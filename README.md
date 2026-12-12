@@ -306,7 +306,7 @@ python signin.py accounts
 
 输出类似：
 
-```
+```text
 已绑定 2 个账号：work（当前），home
 ```
 
@@ -686,14 +686,18 @@ bash uninstall-qoder-macos.sh
 > 上游另提供跨平台的一键安装 `install-windows.ps1`（PowerShell）与 macOS `workbuddy-auto-signin.plist.example`（launchd），可按需选用。
 
 ### 飞书推送配置
+
 优先级：环境变量 > config.json：
+
 - 环境变量 `WORKBUDDY_FEISHU_WEBHOOK=https://open.feishu.cn/open-apis/bot/v2/hook/xxxx`
 - 或写入 `<项目根>/config.json` 的 `feishuWebhook` 字段（参考 `config.example.json`；该文件已被 `.gitignore` 忽略，切勿提交真实 webhook）
 
-`auto` / `silent` / `growth` 模式下打印结果并推送；本地测试可用 `python signin.py auto --no-push` 或设 `WORKBUDDY_NO_PUSH=1` 跳过推送。
+`auto` / `silent` / `growth` 以及轮询（本轮有变化时）会推送；多账号只推一条汇总。本地测试可用 `python signin.py auto --no-push` 或设 `WORKBUDDY_NO_PUSH=1` 跳过推送。
 
 ### 其它可外部化配置（config.json）
+
 优先级：环境变量 > config.json > 内置默认：
+
 - `authFile`：手动指定凭据文件路径（等同于 `WORKBUDDY_AUTH_FILE`）
 - `feishuWebhook`：飞书机器人 webhook
 
