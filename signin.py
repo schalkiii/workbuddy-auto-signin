@@ -73,7 +73,7 @@ import urllib.request
 import urllib.parse
 import uuid
 from contextlib import closing, contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 DEFAULT_ENDPOINT = "https://copilot.tencent.com"
 MINIPROGRAM_HEADERS = {"X-Client-Platform": "miniprogram"}
@@ -2196,7 +2196,28 @@ def _feishu_notify(report):
                 return None
     except Exception:
         pass  # 第三方错误可能带 Webhook/Secret，只返回固定提示。
+    if _feishu_curl_fallback(webhook, payload):
+        return None
     return "飞书推送失败，请检查网络及 Webhook / Secret 配置"
+
+
+def _feishu_curl_fallback(webhook, payload):
+    """urllib 推送失败时用 curl 回退一次（--ssl-no-revoke 规避证书吊销检查离线失败）。"""
+    args = ["curl", "-sS", "--max-time", "5", "-H", "Content-Type: application/json;charset=utf-8",
+            "-d", _dumps(payload), webhook]
+    if sys.platform == "win32":
+        args.insert(1, "--ssl-no-revoke")
+    try:
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=10, check=False,
+                              encoding="utf-8", errors="replace",
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if proc.returncode != 0:
+            return False
+        body = json.loads(proc.stdout or "{}")
+        code = body.get("code", body.get("StatusCode")) if isinstance(body, dict) else None
+        return type(code) is int and code == 0
+    except Exception:
+        return False
 
 
 def emit(out, action):
@@ -2380,6 +2401,131 @@ def _fetch_remaining_credits(headers, endpoint):
     except Exception:
         pass
     return None
+
+
+# 逐包积分到期口径与客户端 cashier 对齐（吸收自 ai-ide-daily-checkin）：
+# 套餐类循环权益包只显示刷新时间、不显示到期时间，故只计余额不参与「最近到期」；
+# 切片包（CapacityType=4，如个人体验版）取当日切片余量而非总容量 CapacityRemain。
+CREDITS_PLAN_PACKAGE_PREFIXES = (
+    "TCACA_code_002_", "TCACA_code_003_", "TCACA_code_005_", "TCACA_code_008_",
+    "TCACA_code_023_", "TCACA_code_026_", "TCACA_code_027_", "TCACA_code_028_",
+    "TCACA_code_035_", "TCACA_code_037_", "TCACA_code_039_", "TCACA_code_040_",
+    "TCACA_code_043_",
+)
+CREDITS_FREE_PACKAGE_PREFIX = "TCACA_code_001_"
+
+
+def _credit_number(value):
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return num if math.isfinite(num) and num > 0 else 0.0
+
+
+def _credit_pack_remaining(acct):
+    if int(_credit_number(acct.get("CapacityType"))) == 4:
+        slices = acct.get("SlicePeriodUsageDetails") or []
+        if slices and isinstance(slices[0], dict):
+            return _credit_number(slices[0].get("SlicePeriodCapacityRemainPrecise"))
+    value = acct.get("CycleCapacityRemainPrecise")
+    if value is None:
+        value = acct.get("CycleCapacityRemain")
+    if value is None:
+        value = acct.get("CapacityRemainPrecise", acct.get("CapacityRemain"))
+    return _credit_number(value)
+
+
+def _credit_expire_ts(value):
+    """把 epoch 毫秒/秒或常见时间字符串解析为本地时间戳；无法解析返回 None。"""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)) or str(value).strip().isdigit():
+        num = float(value)
+        if num <= 0:
+            return None
+        if num > 1e11:
+            num /= 1000.0
+        try:
+            return datetime.fromtimestamp(num).timestamp()
+        except (OverflowError, OSError, ValueError):
+            return None
+    text = str(value).strip().replace("T", " ")
+    for fmt, length in (("%Y-%m-%d %H:%M:%S", 19), ("%Y-%m-%d %H:%M", 16), ("%Y-%m-%d", 10)):
+        try:
+            return datetime.strptime(text[:length], fmt).timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+def summarize_credit_expiry(accounts, now=None):
+    """把 get-user-resource 的 Accounts 归纳为余额/到期小结（纯函数）。"""
+    now_ts = time.time() if now is None else now
+    packs, remaining = [], 0.0
+    for acct in accounts or []:
+        if not isinstance(acct, dict) or acct.get("Status") != 0:
+            continue
+        left = _credit_pack_remaining(acct)
+        if left <= 0:
+            continue
+        remaining += left
+        code = acct.get("PackageCode") or ""
+        if code.startswith(CREDITS_PLAN_PACKAGE_PREFIXES):
+            continue
+        value = (acct.get("CycleEndTime") if code.startswith(CREDITS_FREE_PACKAGE_PREFIX)
+                 else (acct.get("DeductionEndTime") or acct.get("ExpiredTime")
+                       or acct.get("CycleEndTime")))
+        expire_ts = _credit_expire_ts(value)
+        if expire_ts is not None:
+            packs.append((expire_ts, left))
+    packs.sort(key=lambda item: item[0])
+    summary = {
+        "remaining": _format_credit_balance(remaining),
+        "expiring_7d": _format_credit_balance(
+            sum(left for ts, left in packs if now_ts <= ts <= now_ts + 7 * 86400)),
+    }
+    if packs:
+        summary["nearest_expire"] = datetime.fromtimestamp(packs[0][0]).strftime("%m-%d %H:%M")
+        summary["nearest_credits"] = _format_credit_balance(packs[0][1])
+    return summary
+
+
+def format_credit_expiry(summary):
+    if not summary:
+        return ""
+    text = "积分余额 %s" % summary.get("remaining", "?")
+    if summary.get("nearest_expire"):
+        text += "，最近到期 %s（%s）" % (
+            summary["nearest_expire"], summary.get("nearest_credits", "?"))
+    if summary.get("expiring_7d"):
+        text += "，7天内到期 %s" % summary["expiring_7d"]
+    return text
+
+
+def fetch_credit_expiry(headers, endpoint):
+    """只读查询逐包积分余额与到期（必须带 CodeBuddyCN UA）；失败静默返回 None。"""
+    if _budget_left() <= 0:
+        return None
+    try:
+        now = datetime.now()
+        body = {
+            "PageNumber": 1, "PageSize": 100,
+            "ProductCode": "p_tcaca", "Status": [0, 3],
+            "PackageEndTimeRangeBegin": now.strftime("%Y-%m-%d %H:%M:%S"),
+            "PackageEndTimeRangeEnd": (now + timedelta(days=101 * 365)).strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        req_headers = dict(headers or {})
+        req_headers["User-Agent"] = "CodeBuddyCN"
+        code, doc = post(endpoint + "/billing/meter/get-user-resource", req_headers, body, retry=True)
+        if not _api_success(code, doc) or not isinstance(doc, dict):
+            return None
+        inner = ((doc.get("data") or {}).get("Response") or {}).get("Data") or {}
+        if not isinstance(inner, dict):
+            return None
+        return summarize_credit_expiry(inner.get("Accounts") or [])
+    except Exception:
+        return None
 
 
 def run_growth(headers, endpoint):
@@ -3206,6 +3352,10 @@ def run_daily(headers, endpoint):
     out["credits_gained"] = checkin_credits + growth_credits
     if growth_credits or gcode != 0:
         out["report"] += "；" + gout["report"]
+    if code == 0 and gcode == 0:
+        expiry_note = format_credit_expiry(fetch_credit_expiry(headers, endpoint))
+        if expiry_note:
+            out["report"] += "；" + expiry_note
     # 成长中心有需要处理的失败即返回非零；保留签到成功结果，同时透传提醒。
     if gcode != 0 and code == 0:
         code = gcode

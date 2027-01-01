@@ -43,6 +43,9 @@ class IsolatedTestCase(unittest.TestCase):
         self.environment.start()
         self.addCleanup(self.environment.stop)
         signin._start_budget()
+        expiry_patch = patch.object(signin, "fetch_credit_expiry", return_value=None)
+        expiry_patch.start()
+        self.addCleanup(expiry_patch.stop)
 
     def write_session(self, uid):
         path = Path(self.temp.name) / (uid + ".info")

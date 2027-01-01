@@ -16,6 +16,9 @@ def response(data):
 class MakeupTests(unittest.TestCase):
     def setUp(self):
         signin._start_budget()
+        expiry_patch = patch.object(signin, "fetch_credit_expiry", return_value=None)
+        expiry_patch.start()
+        self.addCleanup(expiry_patch.stop)
         self.streak = {
             "launch_date": "2026-06-17",
             "streak": {"days": 1, "makeup_dates": ["2026-09-01"]},

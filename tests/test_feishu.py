@@ -53,6 +53,9 @@ class FeishuTests(unittest.TestCase):
         self.http = patch.object(signin.urllib.request, "urlopen", return_value=Response())
         self.urlopen = self.http.start()
         self.addCleanup(self.http.stop)
+        self.curl_patch = patch.object(signin, "_feishu_curl_fallback", return_value=False)
+        self.curl_fallback = self.curl_patch.start()
+        self.addCleanup(self.curl_patch.stop)
 
     def emit(self, out=None, action="silent"):
         out = out or {"result": "CLAIMED", "report": "成功领取 100 积分"}
@@ -202,12 +205,37 @@ class FeishuTests(unittest.TestCase):
         out = {"result": "CLAIMED", "report": "claimed"}
         self.emit(out)
         self.assertEqual(self.urlopen.call_count, 1)
+        self.assertEqual(self.curl_fallback.call_count, 1)
         self.assertNotIn("notification_warning", out)
         logged = self.last_log()
         self.assertIn("notification_warning", logged)
         self.assertNotIn(self.WEBHOOK, json.dumps(logged))
         self.assertNotIn(self.SECRET, json.dumps(logged))
         self.assertFalse(logged["needs_attention"])
+
+    def test_curl_fallback_recovers_failed_urlopen(self):
+        os.environ["WORKBUDDY_FEISHU_WEBHOOK"] = self.WEBHOOK
+        self.urlopen.side_effect = OSError("offline")
+        self.curl_fallback.return_value = True
+        self.emit()
+        self.curl_fallback.assert_called_once()
+        self.assertNotIn("notification_warning", self.last_log())
+
+    def test_curl_fallback_invokes_curl_with_ssl_no_revoke_on_windows(self):
+        self.curl_patch.stop()
+        completed = type("Completed", (), {"returncode": 0, "stdout": '{"code":0}'})()
+        with patch.object(signin.sys, "platform", "win32"), \
+                patch.object(signin.subprocess, "run", return_value=completed) as run:
+            self.assertTrue(signin._feishu_curl_fallback(self.WEBHOOK, {"msg_type": "text"}))
+        args = run.call_args.args[0]
+        self.assertEqual(args[0], "curl")
+        self.assertIn("--ssl-no-revoke", args)
+        self.assertIn("--max-time", args)
+        self.assertEqual(run.call_args.kwargs["timeout"], 10)
+        # 非零退出或业务码非 0 都判失败
+        failed = type("Completed", (), {"returncode": 0, "stdout": '{"code":19021}'})()
+        with patch.object(signin.subprocess, "run", return_value=failed):
+            self.assertFalse(signin._feishu_curl_fallback(self.WEBHOOK, {}))
 
     def test_serverchan_and_feishu_can_both_be_configured(self):
         os.environ["WORKBUDDY_SERVERCHAN_SENDKEY"] = "SCT123synthetic-secret"

@@ -54,6 +54,9 @@ def envelope_token():
 class AccountTestCase(unittest.TestCase):
     def setUp(self):
         signin._start_budget()
+        expiry_patch = patch.object(signin, "fetch_credit_expiry", return_value=None)
+        expiry_patch.start()
+        self.addCleanup(expiry_patch.stop)
         signin._sensitive_values.clear()
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

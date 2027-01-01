@@ -6,6 +6,8 @@
 
 ### Added
 
+- 积分到期汇总（吸收自姊妹项目 `ai-ide-daily-checkin` 的客户端口径，纯标准库实现）：`auto` / `silent` 在签到与成长中心全部成功时，通过 `get-user-resource`（带 `User-Agent: CodeBuddyCN`）只读查询活跃权益包，在汇报末尾追加「积分余额 / 最近到期时间与数量 / 7 天内到期」摘要；切片包（`CapacityType=4`）按当日切片余量计、套餐循环包只计余额不计到期，查询失败静默省略不影响主流程与退出码（`summarize_credit_expiry` / `fetch_credit_expiry` / `format_credit_expiry`）。
+- 飞书推送增加 curl 回退：`_feishu_notify` 在 `urllib` 请求失败（网络异常或非零业务码）时，额外用系统 `curl`（Windows 带 `--ssl-no-revoke` 规避证书吊销离线检查失败）重发一次相同 payload，成功则不记 `notification_warning`；仍保持单次失败不重试 urlopen、不泄露 Webhook/Secret。新增 `tests/test_credit_expiry.py` 并扩充 `tests/test_feishu.py`。
 - 新增 Windows 任务计划一键调度能力（参考 `trae-daily-checkin` 的 `schtasks` 方案）：
   - `install-schedule.bat`：注册名为 `WorkBuddyAutoSignin` 的每日任务（默认 00:05，支持自定义时间）。
   - `scheduled-run.bat`：非交互运行器，供任务计划调用；自动解析 Python 绝对路径、运行 `signin.py auto`、落日志。
