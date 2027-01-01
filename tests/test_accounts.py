@@ -64,6 +64,10 @@ class AccountTestCase(unittest.TestCase):
             "WORKBUDDY_ACCOUNTS_DIR": str(self.accounts_root),
             "WORKBUDDY_AUTH_FILE": str(self.client_file),
             "WORKBUDDY_SIGNIN_LOG": str(self.root / "signin.log"),
+            "WORKBUDDY_SERVERCHAN_SENDKEY": "",
+            "WORKBUDDY_FEISHU_WEBHOOK": "",
+            "WORKBUDDY_FEISHU_SECRET": "",
+            "WORKBUDDY_ENV_FILE": str(self.root / ".env"),
             "WORKBUDDY_ENDPOINT": "",
             "WORKBUDDY_BUDGET_SECONDS": "",
         })
@@ -136,6 +140,50 @@ class BindTests(AccountTestCase):
             self.bind("home")
         self.bind("home", force=True)
         self.assertEqual(len(signin.load_registry()["accounts"]), 2)
+
+    def test_force_cannot_merge_two_bound_identities(self):
+        self.bind_ab()
+        before = {p.name: p.read_bytes() for p in self.accounts_root.iterdir()}
+        for name, owner, uid in (("a", "b", UID_B), ("b", "a", UID_A)):
+            with self.subTest(name=name):
+                self.write_client(credential(uid=uid, token="new-token"))
+                with self.assertRaises(signin.AccountsError) as ctx:
+                    self.bind(name, force=True)
+                report = ctx.exception.report
+                self.assertIn("已绑定为「%s」" % owner, report)
+                self.assertIn("「%s」" % name, report)
+                self.assertNotIn(UID_A, report)
+                self.assertNotIn(UID_B, report)
+                self.assertNotIn("new-token", report)
+                self.assertEqual({p.name: p.read_bytes() for p in self.accounts_root.iterdir()},
+                                 before)
+
+    def test_conflict_from_explicit_file_does_not_suggest_force(self):
+        self.bind_ab()
+        source = self.root / "other.info"
+        source.write_text(json.dumps(credential(uid=UID_A)), encoding="utf-8")
+        for force in (False, True):
+            with self.subTest(force=force), self.assertRaises(signin.AccountsError) as ctx:
+                self.bind("b", source=source, force=force)
+            self.assertNotIn("--force", ctx.exception.report)
+            self.assertIn("已绑定为「a」", ctx.exception.report)
+
+    def test_identity_conflict_takes_priority_over_similar_names(self):
+        self.bind("work", credential(uid=UID_A))
+        self.bind("Work", credential(uid=UID_B), force=True)
+        with self.assertRaises(signin.AccountsError) as ctx:
+            self.bind("work")
+        self.assertIn("已绑定为「Work」", ctx.exception.report)
+        self.assertNotIn("--force", ctx.exception.report)
+
+    def test_refresh_same_identity_with_an_alias_keeps_both_bindings(self):
+        self.bind("work")
+        self.bind("home", force=True)
+        self.bind("work", credential(token="updated-token"), force=True)
+        work = Path(signin.credential_path(signin.find_account("work")))
+        home = Path(signin.credential_path(signin.find_account("home")))
+        self.assertEqual(work.read_bytes(), self.client_file.read_bytes())
+        self.assertEqual(json.loads(home.read_bytes()), credential())
 
     def test_bind_rejects_unusable_credentials(self):
         missing = self.root / "missing.info"
@@ -492,6 +540,106 @@ except signin.AccountsError:
         self.run_concurrent_binds(same_uid=True)
 
 
+class RegistryLockOpenRetryTests(AccountTestCase):
+    """.registry.lock 打开阶段遇到瞬时 PermissionError 的退避与预算边界（issue #65）。"""
+
+    @unittest.skipUnless(os.name == "nt", "Windows 瞬时 PermissionError 重试")
+    def test_windows_transient_open_permission_error_is_retried(self):
+        real_open = open
+        attempts = []
+
+        def flaky_open(file, *args, **kwargs):
+            if os.path.basename(os.fspath(file)) == signin.REGISTRY_LOCK_NAME:
+                attempts.append(1)
+                if len(attempts) <= 3:
+                    raise PermissionError(13, "Permission denied")
+            return real_open(file, *args, **kwargs)
+
+        with patch("builtins.open", side_effect=flaky_open):
+            with signin._registry_lock(timeout=5.0):
+                # 重试拿到句柄后必须真正持有互斥锁，而不只是文件存在
+                other = real_open(os.path.join(signin.accounts_dir(), signin.REGISTRY_LOCK_NAME), "a+b")
+                try:
+                    with self.assertRaises(OSError):
+                        signin._try_lock(other)
+                finally:
+                    other.close()
+        self.assertEqual(len(attempts), 4)
+
+    @unittest.skipUnless(os.name == "nt", "Windows 瞬时 PermissionError 重试")
+    def test_windows_persistent_open_permission_error_raises_accounts_error(self):
+        clock = [1000.0]
+
+        def fake_sleep(seconds):
+            clock[0] += seconds
+
+        with patch("builtins.open", side_effect=PermissionError(13, "Permission denied")), \
+                patch.object(signin.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(signin.time, "sleep", side_effect=fake_sleep):
+            with self.assertRaises(signin.AccountsError) as ctx:
+                with signin._registry_lock(timeout=2.0):
+                    self.fail("open 持续失败时不应进入锁内")
+        self.assertEqual(ctx.exception.result, "ERROR")
+        self.assertIn("占用", str(ctx.exception))
+        self.assertLessEqual(clock[0] - 1000.0, 2.1)
+
+    @unittest.skipUnless(os.name == "nt", "Windows 瞬时 PermissionError 重试")
+    def test_open_retry_and_acquire_share_one_timeout_budget_and_release_handle(self):
+        real_open = open
+        clock = [1000.0]
+        open_attempts = []
+
+        def slow_fail_open(file, *args, **kwargs):
+            if os.path.basename(os.fspath(file)) == signin.REGISTRY_LOCK_NAME:
+                open_attempts.append(1)
+                if len(open_attempts) <= 2:
+                    clock[0] += 0.8
+                    raise PermissionError(13, "Permission denied")
+            return real_open(file, *args, **kwargs)
+
+        def fake_sleep(seconds):
+            clock[0] += seconds
+
+        # 前两次失败的 open 各消耗 0.8s，第三次 open 很快成功（累计约 1.7s）；
+        # 后续抢锁必须只剩约 0.3s 预算，总耗时不能超过调用方给的 2.0s 太多。
+        acquire_timeouts = []
+        real_acquire = signin._acquire_registry_lock
+
+        def spy_acquire(handle, timeout):
+            acquire_timeouts.append(timeout)
+            return real_acquire(handle, timeout)
+
+        with patch("builtins.open", side_effect=slow_fail_open), \
+                patch.object(signin.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(signin.time, "sleep", side_effect=fake_sleep), \
+                patch.object(signin, "_acquire_registry_lock", side_effect=spy_acquire), \
+                patch.object(signin, "_try_lock", side_effect=OSError("locked")):
+            with self.assertRaises(signin.AccountsError):
+                with signin._registry_lock(timeout=2.0):
+                    self.fail("抢锁超时时不应进入锁内")
+
+        self.assertEqual(len(open_attempts), 3)
+        self.assertEqual(len(acquire_timeouts), 1)
+        self.assertAlmostEqual(acquire_timeouts[0], 0.3, delta=0.02)
+        self.assertGreaterEqual(clock[0] - 1000.0, 1.9)
+        self.assertLessEqual(clock[0] - 1000.0, 2.1)
+        # 超时退出后句柄已关闭且未留下持锁状态，可立即正常获取同一把锁
+        with signin._registry_lock(timeout=1.0):
+            pass
+
+    @unittest.skipIf(os.name == "nt", "POSIX 权限错误保持立即抛出")
+    def test_posix_open_permission_error_is_not_retried(self):
+        lock_name = signin.REGISTRY_LOCK_NAME
+        with patch("builtins.open", side_effect=PermissionError(13, "Permission denied")) as mocked_open, \
+                patch.object(signin.time, "sleep") as mocked_sleep:
+            with self.assertRaises(PermissionError):
+                with signin._registry_lock(timeout=15.0):
+                    self.fail("权限错误时不应进入锁内")
+        self.assertEqual(mocked_open.call_count, 1)
+        self.assertTrue(str(mocked_open.call_args.args[0]).endswith(lock_name))
+        mocked_sleep.assert_not_called()
+
+
 class RegistryValidationTests(AccountTestCase):
     def test_internal_files_cannot_be_used_as_credential_paths(self):
         for filename in (signin.ACCOUNTS_REGISTRY_NAME, signin.REGISTRY_LOCK_NAME,
@@ -711,6 +859,8 @@ class RotationTests(AccountTestCase):
         out = emitted[-1]
         rows = {row["account"]: row["result"] for row in out["accounts"]}
         self.assertEqual(rows, {"a": "CLAIMED", "b": "AUTH_REJECTED"})
+        self.assertIn("登录「b」", out["report"])
+        self.assertEqual(out["report"].count("signin.py bind b --force"), 1)
         self.assertTrue(out["needs_attention"])
 
     def test_unexpected_exception_isolated_to_one_account(self):
@@ -765,7 +915,10 @@ class RotationTests(AccountTestCase):
         self.assertEqual([token for token, _ in self.calls], ["token-a", "token-b"])
         row = next(r for r in emitted[-1]["accounts"] if r["account"] == "old")
         self.assertEqual(row["result"], "EXPIRED")
-        self.assertIn("bind old --force", row["report"])
+        self.assertIn("signin.py bind old --force", row["report"])
+        self.assertEqual(row["report"].count("bind"), 1)
+        self.assertEqual(row["report"].count("--force"), 1)
+        self.assertIn("登录「old」", row["report"])
 
     def test_missing_snapshot_is_reported_per_account(self):
         entry = signin.find_account("b")
@@ -775,6 +928,8 @@ class RotationTests(AccountTestCase):
         self.assertEqual(code, 1)
         row = next(r for r in emitted[-1]["accounts"] if r["account"] == "b")
         self.assertEqual(row["result"], "MISSING")
+        self.assertIn("登录「b」", row["report"])
+        self.assertIn("signin.py bind b --force", row["report"])
 
     def test_same_identity_bound_twice_runs_once(self):
         self.bind("a-copy", force=True)
@@ -1045,6 +1200,7 @@ class BoundIdentityExecutionTests(AccountTestCase):
 
     def test_explicit_mismatch_is_rejected_before_decryption(self):
         self.replace_a_with_b(token=envelope_token())
+        self.write_client(credential(uid=UID_A))
         with patch.object(signin, "resolve_session") as resolve, \
                 patch.object(signin, "run_daily") as daily, \
                 patch.object(signin, "emit") as emit:
@@ -1052,6 +1208,8 @@ class BoundIdentityExecutionTests(AccountTestCase):
         resolve.assert_not_called()
         daily.assert_not_called()
         self.assertEqual(emit.call_args.args[0]["reason"], "UID_MISMATCH")
+        self.assertIn("快照", emit.call_args.args[0]["report"])
+        self.assertNotIn("--force", emit.call_args.args[0]["report"])
 
     def test_doctor_mismatch_is_rejected_before_runtime_probe(self):
         self.replace_a_with_b(token=envelope_token())

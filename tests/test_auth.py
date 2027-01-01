@@ -42,6 +42,10 @@ class AuthTests(unittest.TestCase):
         self.environment = patch.dict(os.environ, {
             "WORKBUDDY_AUTH_FILE": str(self.auth_file),
             "WORKBUDDY_SIGNIN_LOG": str(Path(self.temp.name) / "signin.log"),
+            "WORKBUDDY_SERVERCHAN_SENDKEY": "",
+            "WORKBUDDY_FEISHU_WEBHOOK": "",
+            "WORKBUDDY_FEISHU_SECRET": "",
+            "WORKBUDDY_ENV_FILE": str(Path(self.temp.name) / ".env"),
             # 隔离账号清单：否则本机绑过账号时，_run 会轮转真实账号，测试变成联网跑。
             "WORKBUDDY_ACCOUNTS_DIR": str(Path(self.temp.name) / "accounts"),
         })
@@ -96,6 +100,52 @@ class AuthTests(unittest.TestCase):
         value["account"]["enterpriseId"] = ""
         value["auth"]["domain"] = ""
         self.assertNotIn("X-Domain", signin.build_headers(signin.resolve_session(value)))
+
+    def test_enterprise_headers_follow_account_type(self):
+        cases = (
+            ({"uid": "synthetic-user"}, ()),
+            ({"uid": "synthetic-user", "enterpriseId": "synthetic-enterprise"},
+             ("X-Enterprise-Id", "X-Tenant-Id")),
+            ({"uid": "synthetic-user", "enterpriseId": "synthetic-enterprise",
+              "type": "personal"}, ("X-Enterprise-Id", "X-Tenant-Id")),
+            ({"uid": "synthetic-user", "enterpriseId": "synthetic-enterprise",
+              "type": "ultimate"}, ()),
+            ({"uid": "synthetic-user", "enterpriseId": "synthetic-enterprise",
+              "type": "exclusive"}, ()),
+            ({"uid": "synthetic-user", "enterpriseId": "synthetic-enterprise",
+              "type": "enterprise"}, ()),
+            ({"uid": "synthetic-user", "enterpriseId": "synthetic-enterprise",
+              "type": "Ultimate"}, ()),
+            ({"uid": "synthetic-user", "enterpriseId": "synthetic-enterprise",
+              "type": "EXCLUSIVE"}, ()),
+        )
+        for account, expected in cases:
+            value = session()
+            value["account"] = account
+            with self.subTest(account=account):
+                headers = signin.build_headers(signin.resolve_session(value))
+                self.assertEqual(headers["X-User-Id"], "synthetic-user")
+                for name in ("X-Enterprise-Id", "X-Tenant-Id"):
+                    if name in expected:
+                        self.assertEqual(headers[name], "synthetic-enterprise")
+                    else:
+                        self.assertNotIn(name, headers)
+
+    def test_enterprise_account_headers_flow_to_signin_and_growth(self):
+        for account_type in ("ultimate", "exclusive"):
+            value = session()
+            value["account"]["type"] = account_type
+            self.auth_file.write_text(json.dumps(value), encoding="utf-8")
+            with patch.object(signin, "run_daily", return_value=(0, {"result": "OK"}, True)) as daily, \
+                    patch.object(signin, "run_growth", return_value=(0, {"result": "GROWTH"})) as growth:
+                signin._run_one_account("auto", self.auth_file)
+                signin._run_one_account("growth", self.auth_file)
+            with self.subTest(account_type=account_type):
+                for call in (daily.call_args, growth.call_args):
+                    headers = call.args[0]
+                    self.assertEqual(headers["X-User-Id"], "synthetic-user")
+                    self.assertNotIn("X-Enterprise-Id", headers)
+                    self.assertNotIn("X-Tenant-Id", headers)
 
     def test_envelope_validation_before_runtime(self):
         invalid = [wrapper(suite=2), wrapper(suite=True), wrapper(keyId="Z" * 16),
@@ -346,6 +396,82 @@ class AuthTests(unittest.TestCase):
             expected = os.path.join(self.temp.name, signin.CLI_AUTH_BASENAME)
             with patch("os.path.exists", side_effect=lambda path: path == expected):
                 self.assertEqual(signin.find_auth_file()[0], expected)
+
+    def test_windows_vscode_extension_auth_path(self):
+        # issue #69：只有 VSCode CodeBuddy 扩展登录态时，凭据文件名带 @vscode 后缀。
+        home = Path(self.temp.name)
+        local = home / "AppData" / "Local"
+        expected = str(local / signin.VSCODE_AUTH_BASENAME)
+        with patch.dict(os.environ, {"WORKBUDDY_AUTH_FILE": "", "LOCALAPPDATA": str(local)}, clear=False), \
+                patch("os.path.expanduser", return_value=str(home)), \
+                patch("os.path.exists", side_effect=lambda path: path == expected):
+            found, looked_in = signin.find_auth_file()
+        self.assertEqual(found, expected)
+        self.assertIn(expected, looked_in)
+
+    def test_vscode_auth_ranks_after_desktop_and_cli(self):
+        home = Path(self.temp.name)
+        local = home / "AppData" / "Local"
+        desktop = local / signin.AUTH_BASENAME
+        ai_desktop = local / signin.AI_AUTH_BASENAME
+        cli = local / signin.CLI_AUTH_BASENAME
+        vscode = local / signin.VSCODE_AUTH_BASENAME
+        for p in (desktop, ai_desktop, cli, vscode):
+            p.parent.mkdir(parents=True, exist_ok=True)
+
+        def found():
+            with patch.dict(os.environ, {"WORKBUDDY_AUTH_FILE": "", "LOCALAPPDATA": str(local)}, clear=False), \
+                    patch("os.path.expanduser", return_value=str(home)):
+                return signin.find_auth_file()[0]
+
+        vscode.touch()
+        self.assertEqual(found(), str(vscode))
+        cli.touch()
+        self.assertEqual(found(), str(cli))
+        ai_desktop.touch()
+        self.assertEqual(found(), str(ai_desktop))
+        desktop.touch()
+        self.assertEqual(found(), str(desktop))
+
+    def test_vscode_auth_plaintext_needs_no_desktop_runtime(self):
+        # 扩展凭据是明文 JSON（domain=www.codebuddy.cn）：没有桌面端可执行程序也能直接用。
+        home = Path(self.temp.name)
+        local = home / "AppData" / "Local"
+        vscode = local / signin.VSCODE_AUTH_BASENAME
+        vscode.parent.mkdir(parents=True, exist_ok=True)
+        value = session("synthetic-vscode-token")
+        value["auth"].pop("endpoint", None)
+        value["auth"]["domain"] = "www.codebuddy.cn"
+        vscode.write_text(json.dumps(value), encoding="utf-8")
+        with patch.dict(os.environ, {"WORKBUDDY_AUTH_FILE": "", "LOCALAPPDATA": str(local)}, clear=False), \
+                patch("os.path.expanduser", return_value=str(home)), \
+                patch.object(signin, "find_workbuddy_runtime",
+                             side_effect=AssertionError("明文凭据不应查找桌面端运行时")):
+            path = signin.find_auth_file()[0]
+            self.assertEqual(path, str(vscode))
+            resolved = signin.resolve_session(signin.load_session(path))
+            headers = signin.build_headers(resolved)
+        self.assertEqual(headers["Authorization"], "Bearer synthetic-vscode-token")
+        self.assertEqual(headers["X-User-Id"], "synthetic-user")
+        self.assertEqual(signin.session_endpoint(resolved), signin.DEFAULT_ENDPOINT)
+
+    def test_migrated_workbuddy_auth_path_takes_priority_over_legacy(self):
+        home = Path(self.temp.name)
+        local = home / "AppData" / "Local"
+        migrated = home / ".workbuddy" / "auth" / "workbuddy-desktop.info"
+        legacy = local / signin.AUTH_BASENAME
+        migrated_ai = home / ".workbuddy" / "auth" / "workbuddy-desktop-ai.info"
+        legacy_ai = local / signin.AI_AUTH_BASENAME
+        env = {"WORKBUDDY_AUTH_FILE": "", "LOCALAPPDATA": str(local)}
+        with patch.dict(os.environ, env), patch("os.path.expanduser", return_value=str(home)):
+            both = {str(migrated), str(legacy)}
+            with patch("os.path.exists", side_effect=lambda path: path in both):
+                self.assertEqual(signin.find_auth_file()[0], str(migrated))
+            with patch("os.path.exists", side_effect=lambda path: path == str(legacy)):
+                self.assertEqual(signin.find_auth_file()[0], str(legacy))
+            both_ai = {str(migrated_ai), str(legacy_ai)}
+            with patch("os.path.exists", side_effect=lambda path: path in both_ai):
+                self.assertEqual(signin.find_auth_file()[0], str(migrated_ai))
 
 
 @unittest.skipUnless(NODE, "Node is needed only to test the embedded helper")

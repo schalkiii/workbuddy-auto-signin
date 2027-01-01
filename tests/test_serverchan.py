@@ -35,10 +35,11 @@ class ServerChanTests(unittest.TestCase):
         self.log = Path(self.temp.name) / "signin.log"
         environment = patch.dict(os.environ, {
             "WORKBUDDY_SERVERCHAN_SENDKEY": "",
+            "WORKBUDDY_FEISHU_WEBHOOK": "",
+            "WORKBUDDY_FEISHU_SECRET": "",
+            "WORKBUDDY_ENV_FILE": str(Path(self.temp.name) / ".env"),
             "WORKBUDDY_SIGNIN_LOG": str(self.log),
             "WORKBUDDY_BUDGET_SECONDS": "",
-            # 本 fork：置空即禁用飞书推送，避免读到开发机 config.json 干扰 HTTP mock
-            "WORKBUDDY_FEISHU_WEBHOOK": "",
         })
         environment.start()
         self.addCleanup(environment.stop)

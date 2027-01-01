@@ -47,7 +47,7 @@
 
 ## 📋 前置条件
 
-- ✅ 已安装并**登录过 WorkBuddy 桌面端**（登录后自动写出凭据文件，脚本靠它鉴权；Windows 上的 **WorkBuddy AI 版**也会自动识别，见[工作原理](#workbuddy-ai)）；**Windows / Linux** 没装桌面端时，登录过 [CodeBuddy CLI](https://www.codebuddy.cn) 也可以，脚本会自动探测它的凭据
+- ✅ 已安装并**登录过 WorkBuddy 桌面端**（登录后自动写出凭据文件，脚本靠它鉴权；Windows 上的 **WorkBuddy AI 版**也会自动识别，见[工作原理](#workbuddy-ai)）；**Windows / Linux** 没装桌面端时，登录过 [CodeBuddy CLI](https://www.codebuddy.cn) 也可以，脚本会自动探测它的凭据；Windows 上只登录了 **VSCode 的 CodeBuddy 扩展**（未装桌面端/CLI）也会自动探测其凭据
 - ✅ 本机有 **Python 3**（任意版本，无需任何第三方包）
 - ✅ Windows 用模式 B 定时（含 Qoder CN）需要 **Windows 8 及以上**：`.ps1` 依赖系统自带的 `ScheduledTasks` 模块，Windows 7 没有这个组件、升级 PowerShell 也补不上，`schtasks.exe` 不是同一套。实测环境是 Windows 10 22H2 + Windows PowerShell 5.1；Windows 11 只在 CI 里跑过，未做真机验证
 - ⬜ 可选：装了 `git` 就能直接 `clone`；没有的话去仓库页面 **Code → Download ZIP** 解压，效果一样
@@ -297,12 +297,16 @@ python signin.py auto --account current     # 只跑客户端当前登录账号�
 # 1. 在桌面端登录账号 A
 python signin.py bind work
 
-# 2. 在桌面端退出登录、换成账号 B 登录
+# 2. 先完全关闭 WorkBuddy 桌面端（不要点客户端里的「退出登录」），
+#    移走或删除本地凭据文件 workbuddy-desktop.info，再重新打开客户端登录账号 B
 python signin.py bind home
 
 # 3. 确认结果（uid 只显示前 8 位，方便区分即可）
 python signin.py accounts
 ```
+
+> [!WARNING]
+> **切号绑定时不要点击客户端的「退出登录」**——主动退出登录会通知服务端直接吊销当前会话令牌，导致刚绑定的账号 A 快照立刻报 `401 (AUTH_REJECTED)`。先完全关闭客户端再移走/删除本地 `workbuddy-desktop.info`（5.13.1+ 位于 `~/.workbuddy/auth/workbuddy-desktop.info`，旧版位于 `CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info`）后重新登录，可避免触发注销接口。
 
 输出类似：
 
@@ -314,8 +318,9 @@ python signin.py accounts
 
 | 场景 | 行为 |
 |---|---|
-| 账号名重复 | 拒绝，加 `--force` 才覆盖（重新登录后更新凭据就用它） |
-| 同一个登录身份绑成两个名字 | 拒绝，加 `--force` 才能重复绑定（轮转时同 uid 只跑一次，不浪费预算） |
+| 更新已有账号名 | 同一 UID 刷新快照，或用尚未绑定的 UID 替换原身份，都需要 `--force` |
+| 用已绑定的 UID 覆盖另一个已有账号名，且两者原本的 UID 不同 | **即使加 `--force` 也会拒绝**，账号清单和原快照保持不变。这条规则也适用于 `--from` |
+| 给同一 UID 新建别名 | 加 `--force` 可以创建，轮转时同一 UID 只跑一次 |
 | 账号名 | 中英文、数字、`.`、`_`、`-`，1–32 字符，不能以符号开头；`current` / `client` 是保留名（`--account` 选择器已占用） |
 | 与已有账号只差大小写 | 拒绝，加 `--force` 才能同时保留（Windows 文件名不区分大小写，容易混淆） |
 | 凭据不合法（不是 JSON / 没有 accessToken / 没有 uid） | 直接拒绝，不写入半份快照 |
@@ -341,10 +346,12 @@ python signin.py accounts
 
 ### 凭据过期与重新绑定
 
-快照里的令牌和客户端登录时一样有有效期（通常接近一年）。凭据过期、或客户端重新登录后快照失效时，脚本会直接返回 `EXPIRED` / `AUTH_REJECTED`，并提示是哪个账号需要重新绑定：
+快照过期会返回 `EXPIRED`，服务端拒绝认证会返回 `AUTH_REJECTED`。重新登录客户端不会自动更新已绑定的快照。`python signin.py accounts` 显示的是快照里的过期时间。
+
+多个账号需要恢复时，逐个登录并核对身份，在切换到下一个账号前更新当前账号的快照。例如，`work` 和 `home` 已绑定到不同 UID，客户端登录的是 `work`，此时执行 `bind home --force` 会被拒绝。**如果登录的是从未绑定过的新账号，`--force` 仍能替换原身份**，请先确认登录的是目标账号。
 
 ```bash
-# 在桌面端重新登录那个账号，然后
+# 在桌面端登录目标账号并核对身份后执行
 python signin.py bind <名字> --force
 ```
 
@@ -384,6 +391,10 @@ python signin.py bind <名字> --force
 | Windows · WorkBuddy AI 版 | 凭据为 `workbuddy-desktop-ai.info`，后端为 `https://www.workbuddy.ai`；加密凭据用 AI 版自己的 `WorkBuddyAI.exe` 解密。5.9.4 已进行本机解密与只读认证验证 |
 | 其他加密格式或不具备原生存储接口的运行时 | 明确返回 `AUTH_ERROR`，不发送无效令牌 |
 
+**CodeBuddy CLI 国际站**：凭据未指定 `auth.endpoint` 且 `auth.domain` 为 `www.codebuddy.ai`（忽略大小写）时，使用 `https://www.codebuddy.ai` 查询和签到。可先用 `python3 signin.py status` 只读验证。
+
+**企业版登录态**：凭据 `account.type` 为 `ultimate`、`exclusive` 或 `enterprise`（忽略大小写）时，请求不发送 `X-Enterprise-Id` / `X-Tenant-Id` 头，按个人身份领取（服务端会以「企业账号不支持该操作」拒绝企业身份签到，见 issue #17）；其他账号的请求头保持不变。
+
 **WorkBuddy AI 版**的凭据结构与国内版相同，区别是文件名带 `-ai` 后缀、不写 `auth.endpoint`，只用 `auth.domain = www.workbuddy.ai` 标明后端。脚本据此把默认服务地址设为 `https://www.workbuddy.ai`，凭据里显式写了 `endpoint` 时仍以它为准。两版客户端各自持有解密密钥，所以运行时也按版本查找（`WorkBuddyAI\WorkBuddyAI.exe`、卸载项 `WorkBuddy AI <版本>`），不会拿另一版客户端去解密。两版都装且都登录时默认读国内版凭据；要跑 AI 版，用 `WORKBUDDY_AUTH_FILE` 指向 `workbuddy-desktop-ai.info`，或用 `bind <名字> --from <路径>` 把它绑定成一个账号。macOS 的 AI 版尚未适配。
 
 客户端升级可能改变私有接口或格式。先运行 `python signin.py doctor` 检查本地能力，再运行只读的 `python signin.py status` 验证服务端认证；`doctor` 成功不表示解密或服务端认证已验证。
@@ -392,7 +403,9 @@ python signin.py bind <名字> --force
 
 Windows 按 `WORKBUDDY_EXE → 默认安装目录 → 注册表` 的顺序发现客户端。只有默认目录找不到时，才读取当前用户和本机的 32/64 位卸载注册条目，支持自定义安装目录、带空格或逗号的路径。注册表权限不足或条目失效会跳过；未登记的安装仍可用 `WORKBUDDY_EXE` 指定路径。注册表探测只读取信息，不修改注册表，也不执行卸载命令。
 
-自 **WorkBuddy 5.12.1** 起，安装根目录的 `WorkBuddy.exe` 改为版本目录启动器（运行前会向标准输出打印 `activation-log`），真实 Electron 主程序位于 `versions/<版本>/WorkBuddy-app.exe`。自动发现优先从 `activation.record` 读取激活版本，再在对应目录寻找固定名称的客户端主程序（激活记录缺失或失效时按版本号降序回退），同时凭据助手支持从标准输出尾部逐行提取 JSON 回执以容忍启动器前缀日志；`WORKBUDDY_EXE` 显式覆盖时仍保持原样透传（5.12.1+ 请直接指向 `WorkBuddy-app.exe`）。
+自 **WorkBuddy 5.13.1** 起，桌面端凭据迁移至 `~/.workbuddy/auth/workbuddy-desktop.info`（迁移后旧路径 `CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info` 仍会保留但不再生效）。脚本优先探测新路径，旧版或未迁移环境自动回退旧路径。
+
+自 **WorkBuddy 5.12.1** 起，安装根目录的 `WorkBuddy.exe` 改为版本目录启动器（运行前会向标准输出打印 `activation-log`），真实 Electron 主程序位于 `versions/<版本>/WorkBuddy-app.exe`。自动发现优先从 `activation.record` 读取激活版本，再在对应目录寻找固定名称的客户端主程序（激活记录缺失或失效时按版本号降序回退），同时凭据助手支持从标准输出尾部逐行提取 JSON 回执以容忍启动器前缀日志；Windows 下 `WORKBUDDY_EXE` 指向安装根目录的 `WorkBuddy.exe` 时也会自动解析到当前激活版本的 `WorkBuddy-app.exe`，若直接指向具体版本的 `WorkBuddy-app.exe` 则原样保留。
 
 签到流程：
 
@@ -407,7 +420,7 @@ Windows 按 `WORKBUDDY_EXE → 默认安装目录 → 注册表` 的顺序发现
 > [!NOTE]
 > 查询请求按网络错误或服务端 5xx 退避重试，次数受时间预算限制；补登、抽奖、领奖等写操作**不**重试，避免超时发生在服务端处理完成之后造成重复提交。两个签到接口例外——状态查询是只读的，领取接口本身幂等（当天重复领取只会返回「已签」，不会再发一次积分），故允许重试。整个运行受时间预算约束，详见「配置」。
 >
-> 所有请求都打到官方客户端用的同一个 endpoint（国内版 `https://copilot.tencent.com`，AI 版 `https://www.workbuddy.ai`）。签到接口系从桌面端 `app.asar` 逆向得到，仅供个人自动化使用。
+> 所有请求都打到官方客户端用的同一个 endpoint（国内版 `https://copilot.tencent.com`，CodeBuddy CLI 国际站 `https://www.codebuddy.ai`，AI 版 `https://www.workbuddy.ai`）。签到接口系从桌面端 `app.asar` 逆向得到，仅供个人自动化使用。
 
 </details>
 
@@ -422,9 +435,12 @@ Windows 按 `WORKBUDDY_EXE → 默认安装目录 → 注册表` 的顺序发现
 |---|---|
 | `WORKBUDDY_AUTH_FILE` | 自动探测失败时，手动指定凭据文件路径 |
 | `WORKBUDDY_ACCOUNTS_DIR` | 多账号清单与凭据副本的存放目录（默认脚本同目录的 `accounts/`）。目录里是本机登录凭据副本，建议放在只允许自己访问的位置 |
-| `WORKBUDDY_EXE` | 指定与加密凭据对应的客户端**可执行文件**；Windows 5.12.1+ 请指向 `versions/<版本>/WorkBuddy-app.exe`（旧版为 `WorkBuddy.exe`，AI 版为 `WorkBuddyAI.exe`），macOS 为 `.app/Contents/MacOS/` 内实际可执行文件。路径错误时直接报告，不静默回退 |
+| `WORKBUDDY_EXE` | 指定与加密凭据对应的客户端**可执行文件**；Windows 5.12.1+ 可直接指向安装根目录的 `WorkBuddy.exe`（自动解析到当前激活版本的 `WorkBuddy-app.exe`）或指定版本的 `WorkBuddy-app.exe`（旧版为 `WorkBuddy.exe`，AI 版为 `WorkBuddyAI.exe`），macOS 为 `.app/Contents/MacOS/` 内实际可执行文件。路径错误时直接报告，不静默回退 |
 | `WORKBUDDY_SIGNIN_LOG` | `silent` 模式下日志文件路径（默认 `signin.log`） |
+| `WORKBUDDY_ENV_FILE` | 自定义 `.env` 文件路径（默认读取脚本同目录的 `.env`，见「使用 `.env` 配置」） |
 | `WORKBUDDY_SERVERCHAN_SENDKEY` | 可选：Server酱 Turbo / Server酱³ 的 SendKey；配置后，`auto` / `silent` 每次执行发送一条脱敏汇报 |
+| `WORKBUDDY_FEISHU_WEBHOOK` | 可选：飞书（Lark）自定义机器人 Webhook 地址；配置后，`auto` / `silent` 每次执行发送一条脱敏汇报 |
+| `WORKBUDDY_FEISHU_SECRET` | 可选：飞书自定义机器人开启「签名校验」时的密钥，配合 `WORKBUDDY_FEISHU_WEBHOOK` 使用 |
 | `WORKBUDDY_BUDGET_SECONDS` | 单次运行的网络请求时间预算。签到类命令默认 `420`（7 分钟）、上限 `540`；`silent-poll` / `silent-growth` 轮询默认 `180`、上限 `240`。**Windows 上须为正数且小于对应计划任务的 `ExecutionTimeLimit`**（macOS launchd 无此限制）。非法值、`≤0` 或超上限都会夹到安全值，并在输出里附 `config_warning` |
 | `WORKBUDDY_GROWTH_LOG_EMPTY` | 设为 `1`（或 `true`/`yes`/`on`）时，`silent-poll` 连空跑也写日志；默认只在领到东西或出错时记录 |
 | `WORKBUDDY_CAMPAIGN_CODES` | 可选：逗号分隔的官方 `portal/activity/tasks` 活动码列表；未设时自动扫描横幅关联与内置活动码 |
@@ -437,6 +453,23 @@ Windows 按 `WORKBUDDY_EXE → 默认安装目录 → 注册表` 的顺序发现
 > 若你要调整某个任务的 `ExecutionTimeLimit`，须同步改 `signin.py` 顶部对应的 `MAX_BUDGET_SECONDS` / `POLL_MAX_BUDGET_SECONDS`（分别对应签到任务与轮询任务）。
 >
 > macOS 的 launchd **没有** `ExecutionTimeLimit` 这类外部时限，不会把跑久了的任务强杀，所以上面的上限只是 Windows 侧的约束；macOS 上脚本内置的时间预算就是唯一的兜底，保持默认即可。
+
+### 使用 `.env` 配置（可选）
+
+不想把变量写进 shell 配置或计划任务，可以在 `signin.py` 同目录创建一个 `.env` 文件（格式可参考仓库里的 `.env.example`）：
+
+```dotenv
+WORKBUDDY_FEISHU_WEBHOOK=https://open.feishu.cn/open-apis/bot/v2/hook/...
+WORKBUDDY_FEISHU_SECRET=...
+WORKBUDDY_SERVERCHAN_SENDKEY=...
+```
+
+- 脚本启动时自动读取，支持 `#` 注释、空行、`export KEY=VALUE`、单/双引号包裹的值
+- 只加载 `.env.example` 列出的脚本配置。已有环境变量优先，设为空字符串也不会被覆盖
+- 要指定其他路径，请在启动脚本前设置环境变量 `WORKBUDDY_ENV_FILE`。写在 `.env` 内不会生效
+- `KEY= # 说明` 表示空值，`KEY=#内容` 保留开头的 `#`。Windows 文件路径可加引号，反斜杠按原样保留
+- `.env` 可能包含 Webhook / SendKey 等敏感信息，仓库已忽略默认 `.env`；如指定其他配置文件路径，请确保该文件也不会被 Git 提交
+- 使用 UTF-8 编码，文件最大 64 KiB。超限或读取失败时跳过整个文件，格式异常的行会单独跳过
 
 ---
 
@@ -463,6 +496,43 @@ WORKBUDDY_SERVERCHAN_SENDKEY=替换为你的SendKey
 - 每次执行发送一次，不做跨次去重。重复运行或用 `auto` 做成长轮询会增加消息数，请按渠道额度安排频率。
 - 发送内容取自脱敏后的 `report`，可能含账号别名；不发送完整接口响应或认证请求头。SendKey 应保存在本机配置中，不要提交到仓库。
 - 推送请求的超时为 5 秒，不重试。失败时在本地输出或日志里附 `notification_warning`，签到结果和退出码保持原有含义。
+
+---
+
+## 📲 可选：飞书每日签到通知
+
+不想额外注册 Server酱，也可以直接把**飞书自定义机器人**的 Webhook 配到运行环境里，签到汇报会以文本消息发到机器人所在的群。无需安装额外 Python 包，脚本仍可单文件部署。
+
+1. 飞书群设置 → 群机器人 → 添加机器人 → **自定义机器人**，复制 Webhook 地址（`https://open.feishu.cn/open-apis/bot/v2/hook/...`）；
+2. 如果机器人开启了「签名校验」，同时复制签名密钥；
+3. 配置到环境变量或脚本同目录的 `.env` 文件后运行 `signin.py auto`：
+
+```bash
+export WORKBUDDY_FEISHU_WEBHOOK='替换为你的 Webhook 地址'
+export WORKBUDDY_FEISHU_SECRET='替换为你的签名密钥'   # 未开启签名校验可不设
+python3 /你的路径/workbuddy-auto-signin/signin.py auto
+```
+
+如果不想写全局环境变量，把这两行写进 `signin.py` 同目录的 `.env` 即可（详见「使用 `.env` 配置」）：
+
+```dotenv
+WORKBUDDY_FEISHU_WEBHOOK=替换为你的Webhook地址
+WORKBUDDY_FEISHU_SECRET=替换为你的签名密钥
+```
+
+cron 里同样可以直接写在任务行前：
+
+```cron
+WORKBUDDY_FEISHU_WEBHOOK=替换为你的Webhook地址
+5 0 * * * /usr/bin/python3 /你的路径/workbuddy-auto-signin/signin.py silent
+```
+
+- 不配置 Webhook 时不发送通知；`WORKBUDDY_FEISHU_SECRET` 仅在机器人开启签名校验时需要
+- 与 Server酱通知互不冲突：两者都配置时都会发送
+- 仅 `auto` / `silent` 发送：成功、已签过、无活动或失败都会汇报；多账号轮转后汇总成一条；普通轮询、查询、自检和账号管理命令不推送
+- 发送内容取自脱敏后的 `report`，可能含账号别名；不发送完整接口响应或认证请求头
+- 推送请求超时为 5 秒，不重试。失败时在本地输出或日志里附 `notification_warning`，签到结果和退出码保持原有含义
+- Webhook 与密钥应保存在本机配置中，不要提交到仓库；国际版 Lark 的 `https://open.larksuite.com/open-apis/bot/v2/hook/...` 同样支持
 
 ---
 
@@ -504,7 +574,8 @@ WORKBUDDY_SERVERCHAN_SENDKEY=替换为你的SendKey
 | `signin.log` 里查不到轮询记录 | 正常——空跑（已签过 / Buddy 还在路上 / 今日名额已用完）默认不落盘。想逐轮查看就设 `WORKBUDDY_GROWTH_LOG_EMPTY=1` |
 | 轮询任务一直显示「今日旅行名额已用完」 | 服务端每日只放行一次派出，当天已派过就会这样，属正常。第二天自动恢复 |
 | 调试原始返回 | `python signin.py status` 或 `python signin.py all`。当 `claim` 或 `all` 收到处理中回执时，`http` 和 `body` 保留原始返回，`recheck` 记录回查结果 |
-| `EXPIRED` / 多账号里某个账号 `AUTH_REJECTED` | 该账号的凭据快照已过期或被服务端拒绝：重新登录它，再 `python signin.py bind <名字> --force` |
+| `EXPIRED` / 多账号里某个账号 `AUTH_REJECTED` | 重新登录对应账号，核对身份后执行 `python signin.py bind <名字> --force`。多个账号需要逐个更新 |
+| `AUTH_ERROR` / `UID_MISMATCH` | 快照里的 UID 与账号清单不一致。先检查清单和快照是否被替换。`doctor` 也会做这项检查，无法据此判断客户端当前登录了哪个账号 |
 | `DEFERRED` / 多账号提示留到下一轮 | 时间预算不够再跑一个账号，属正常保护；账号数多时调大 `WORKBUDDY_BUDGET_SECONDS`（须小于计划任务时限） |
 | `DEFERRED` / 服务端正在处理同一笔领取 | 领取接口返回 HTTP 429、业务码 10001 和「请求处理中」提示，回查成功且显示仍未签到。脚本留到下一轮确认。回查出错时记录实际错误 |
 | `MISSING` / 凭据副本丢失 | `accounts/` 里的快照被删了：重新登录该账号后 `python signin.py bind <名字> --force` |
@@ -687,12 +758,12 @@ bash uninstall-qoder-macos.sh
 
 ### 飞书推送配置
 
-优先级：环境变量 > config.json：
+上游已内置飞书推送（详见上方「📲 可选：飞书每日签到通知」，支持 `.env` 环境文件与 `WORKBUDDY_FEISHU_SECRET` 签名），本 fork 在此基础上保留两项兼容：
 
-- 环境变量 `WORKBUDDY_FEISHU_WEBHOOK=https://open.feishu.cn/open-apis/bot/v2/hook/xxxx`
-- 或写入 `<项目根>/config.json` 的 `feishuWebhook` 字段（参考 `config.example.json`；该文件已被 `.gitignore` 忽略，切勿提交真实 webhook）
+- **webhook 来源优先级**：环境变量 `WORKBUDDY_FEISHU_WEBHOOK`（或 `.env` 加载）> `config.json` 的 `feishuWebhook` 字段（参考 `config.example.json`，已被 `.gitignore` 忽略）。环境变量只要存在就生效，置空字符串可显式禁用（避免回退读 `config.json`）。
+- **手动跑不推送**：`run-once.bat` 默认带 `--no-push`，也可手动传 `--no-push` 或设 `WORKBUDDY_NO_PUSH=1`。
 
-`auto` / `silent` / `growth` 以及轮询（本轮有变化时）会推送；多账号只推一条汇总。本地测试可用 `python signin.py auto --no-push` 或设 `WORKBUDDY_NO_PUSH=1` 跳过推送。
+推送时机与上游一致：`auto` / `silent` 执行后发送一条脱敏汇报，多账号只推一条汇总；推送失败不抛异常，只写入结果的 `notification_warning` 字段。
 
 ### 其它可外部化配置（config.json）
 

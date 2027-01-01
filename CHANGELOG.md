@@ -17,6 +17,9 @@
 
 ### Changed
 
+- 合并上游 `88lin/workbuddy-auto-signin`（至 `c90d5a7`，v1.8.9）：引入上游原生飞书通知与 `.env` 环境文件配置、WorkBuddy 5.13.1+ 迁移后凭据路径优先发现、VSCode CodeBuddy 扩展凭据自动探测、企业版请求头修复（兼容 `exclusive` / `enterprise` 账号类型，且企业版不发送企业身份请求头）、未指定 endpoint 的 CodeBuddy CLI 国际站识别、清单锁文件 PermissionError 退避重试、`bind --force` 防止误合并已绑定账号等。Windows `.bat` 调度脚本全部保留。
+- 飞书推送改用上游原生实现：删除 fork 自维护的 `push_feishu` 与旧 `_feishu_notify`，只在上游 `_feishu_notify` 中保留三项 fork 兼容——未设 `WORKBUDDY_FEISHU_WEBHOOK` 环境变量时回退读 `config.json` 的 `feishuWebhook`（环境变量置空即显式禁用）、支持 `--no-push` 参数与 `WORKBUDDY_NO_PUSH` 开关、`config.json` 来源的 webhook 加入脱敏集合。上游原生实现额外支持签名校验与 `.env` 加载，推送失败写入 `notification_warning` 字段而非 print，且多账号只推一条汇总。推送触发范围随之与上游对齐为 `auto` / `silent`（不再单独推 `growth` 和轮询）。
+- 测试与 `config.json` 回退的隔离：仅在回退分支对测试进程禁用读取宿主机 `config.json`（上游 `test_feishu.py` 直接单测 `_feishu_notify` 时总是显式设置环境变量，走环境变量分支不受影响）；本地全量 406 个测试通过且未向真实群发送任何请求。
 - 新增 `.markdownlint.json` 声明文档风格的规则豁免，理由：MD013（中文表格与徽章 URL 无法压到 80 列）、MD033（README 的居中布局、徽章与 star-history 图片需要内联 HTML）、MD028 / MD036 / MD041 / MD042 / MD060（提示块分段空行、粗体小标题、首行居中 div、无链接徽章、中文全角字符导致表格宽度检测失真）。这些是上游既有的文档风格，逐行改写会与上游每次合并持续冲突；可以真实修复的空行与代码块语言问题已修复。
 - 合并上游 `88lin/workbuddy-auto-signin`（至 `ae44b17`，v1.8.8）：引入多账号绑定与自动轮转、WorkBuddy AI 版客户端支持、WorkBuddy 5.12.1 启动器适配、Server酱通知、Windows 一键卸载、Windows CodeBuddy CLI 与 Linux 桌面版凭据探测、签到回执校验与定时签到并发去重等。本 fork 的 `config.json` 外部化、飞书推送与 Windows `.bat` 调度脚本全部保留。
 - 飞书推送改挂到上游统一的 `emit()` 出口（原实现分散在 `_dispatch` 各分支，上游重构后已不存在）：多账号模式下只推一条汇总结果，不再每个账号各推一次。

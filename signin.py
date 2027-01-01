@@ -55,6 +55,7 @@ WORKBUDDY_AUTH_FILE 指定。任何模式下都不会打印令牌，可安全分
 
 import base64
 import hashlib
+import hmac
 import json
 import math
 import ntpath
@@ -87,6 +88,8 @@ AUTH_BASENAME = os.path.join("CodeBuddyExtension", "Data", "Public", "auth", "wo
 AI_AUTH_BASENAME = os.path.join("CodeBuddyExtension", "Data", "Public", "auth", "workbuddy-desktop-ai.info")
 AI_DOMAIN = "www.workbuddy.ai"
 AI_ENDPOINT = "https://www.workbuddy.ai"
+CODEBUDDY_DOMAIN = "www.codebuddy.ai"
+CODEBUDDY_ENDPOINT = "https://" + CODEBUDDY_DOMAIN
 EDITION_CN = "cn"
 EDITION_AI = "ai"
 RUNTIME_LAYOUTS = {
@@ -101,6 +104,9 @@ RUNTIME_LAYOUTS = {
 #  JSON 结构与桌面端一致，签到/成长中心接口全部照常工作）
 CLI_AUTH_BASENAME = os.path.join("CodeBuddyExtension", "Data", "Public", "auth",
                                  "Tencent-Cloud.coding-copilot.info")
+# Windows VSCode CodeBuddy 扩展凭据（issue #69 实测：明文 JSON、结构与 CLI 一致）。
+VSCODE_AUTH_BASENAME = os.path.join("CodeBuddyExtension", "Data", "Public", "auth",
+                                    "Tencent-Cloud.coding-copilot@vscode.info")
 
 
 def load_config():
@@ -126,72 +132,11 @@ _fork_config = None
 
 
 def _config():
-    """懒加载 config.json：整轮运行只读一次盘，供 endpoint 覆盖、凭据路径与通知复用。"""
+    """懒加载 config.json：整轮运行只读一次盘，供凭据路径与飞书 webhook 回退复用。"""
     global _fork_config
     if _fork_config is None:
         _fork_config = load_config()
     return _fork_config
-
-
-def push_feishu(text, webhook, timeout=10):
-    """把签到结果推送到飞书群机器人 webhook。推送失败仅告警，不影响退出码。
-
-    主通道 urllib（OpenSSL，自动走系统代理）；失败时回退 curl --ssl-no-revoke
-    （本环境经实战验证可用，规避 Windows schannel 证书吊销离线握手失败）。
-    """
-    if not webhook or not text:
-        return False
-    payload = {
-        "msg_type": "text",
-        "content": {"text": "WorkBuddy 签到：" + text},
-    }
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-
-    # 1) urllib 主通道
-    try:
-        req = urllib.request.Request(
-            webhook, data=body,
-            headers={"Content-Type": "application/json"}, method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", "replace")
-            try:
-                if json.loads(raw).get("code") == 0:
-                    print("[OK] Feishu notification sent")
-                    return True
-            except Exception:
-                pass
-            raise RuntimeError("Feishu responded: " + raw[:200])
-    except Exception as e:
-        print("[WARN] urllib push failed (%s), trying curl..." % e)
-
-    # 2) curl 回退
-    try:
-        fd, tmp = tempfile.mkstemp(suffix=".json", prefix="wb_signin_")
-        with os.fdopen(fd, "wb") as f:
-            f.write(body)
-        try:
-            r = subprocess.run(
-                ["curl", "-sS", "--ssl-no-revoke",
-                 "-H", "Content-Type: application/json", "-d", "@" + tmp, webhook],
-                capture_output=True, text=True, timeout=timeout + 5,
-            )
-            out = (r.stdout or "").strip()
-            try:
-                if r.returncode == 0 and json.loads(out).get("code") == 0:
-                    print("[OK] Feishu notification sent (curl)")
-                    return True
-            except Exception:
-                pass
-            raise RuntimeError("curl rc=%s %s" % (r.returncode, out[:200]))
-        finally:
-            try:
-                os.remove(tmp)
-            except Exception:
-                pass
-    except Exception as e:
-        print("[WARN] Feishu push failed: %s" % e)
-        return False
 
 
 # 伪 HTTP 码：区分"没拿到响应"的两种原因
@@ -260,7 +205,7 @@ TOKEN_LIMIT = 32768
 _sensitive_values = set()
 AUTH_REASONS = {
     "INVALID_FORMAT": "登录凭据格式无效，请检查凭据来源和客户端版本",
-    "UID_MISMATCH": "凭据与绑定账号的身份不一致，请重新登录该账号后执行 bind <账号名> --force",
+    "UID_MISMATCH": "快照身份与账号清单中的绑定记录不一致，已停止使用该快照。请核对账号清单和快照来源",
     "UNSUPPORTED_ENVELOPE": "尚不支持此加密凭据格式，请更新脚本；重新登录不会改变加密格式",
     "RUNTIME_NOT_FOUND": "未找到 WorkBuddy 客户端，请用 WORKBUDDY_EXE 指定其可执行文件",
     "INVALID_RUNTIME_PATH": "WORKBUDDY_EXE 不是可用的可执行文件，请核对路径",
@@ -268,7 +213,7 @@ AUTH_REASONS = {
     "KEY_MISMATCH": "凭据与所选客户端的密钥不匹配，请用 WORKBUDDY_EXE 指定对应客户端",
     "DECRYPT_FAILED": "加密凭据认证失败，请检查客户端版本及凭据是否完整",
     "HELPER_TIMEOUT": "凭据处理超时，已停止子进程，请稍后重试",
-    "HELPER_PROTOCOL": "客户端凭据助手返回无效结果，请检查客户端和脚本版本",
+    "HELPER_PROTOCOL": "客户端凭据助手返回无效结果，请检查客户端、脚本版本及 WORKBUDDY_EXE 环境变量",
 }
 
 # Fixed code only in argv; the encrypted field travels over stdin. Build material
@@ -416,15 +361,21 @@ def _session_edition(session):
     return EDITION_CN
 
 
+def _default_endpoint(session):
+    # CLI 国际站不一定写 endpoint。仅匹配已知域名，不从凭据拼接任意 URL。
+    domain = (session.get("auth") or {}).get("domain")
+    if isinstance(domain, str) and domain.casefold() == CODEBUDDY_DOMAIN:
+        return CODEBUDDY_ENDPOINT
+    return AI_ENDPOINT if _session_edition(session) == EDITION_AI else DEFAULT_ENDPOINT
+
+
 def session_endpoint(session):
     """会话实际使用的服务地址：显式 endpoint 优先；缺省时按客户端版本取默认值。"""
     auth = session.get("auth") or {}
-    default = AI_ENDPOINT if _session_edition(session) == EDITION_AI else DEFAULT_ENDPOINT
-    # 本 fork：只在会话没记录 endpoint 时用 WORKBUDDY_ENDPOINT 兜底。
-    # 不能用 config.json 的全局 endpoint 覆盖——AI 版与国内版的地址由 domain 决定，
-    # 全局值会把其中一类请求打到错误后端（见 tests/test_ai_edition.py）。
+    # 本 fork：只在会话没记录 endpoint 时用 WORKBUDDY_ENDPOINT 兜底，不改写显式值，
+    # 也不读 config.json 的全局 endpoint（AI 版与国内版地址由 domain 决定）。
     override = (os.environ.get("WORKBUDDY_ENDPOINT") or "").strip()
-    return (auth.get("endpoint") or override or default).rstrip("/")
+    return (auth.get("endpoint") or override or _default_endpoint(session)).rstrip("/")
 
 
 def _validate_session(session):
@@ -446,7 +397,7 @@ def _validate_session(session):
                 raise AuthError("INVALID_FORMAT")
     endpoint = session["auth"].get("endpoint")
     if endpoint in (None, ""):
-        endpoint = AI_ENDPOINT if _session_edition(session) == EDITION_AI else DEFAULT_ENDPOINT
+        endpoint = _default_endpoint(session)
     if not isinstance(endpoint, str) or re.search(r"[\s\x00-\x1f\x7f]", endpoint):
         raise AuthError("INVALID_FORMAT")
     try:
@@ -670,7 +621,7 @@ def find_workbuddy_runtime(edition=EDITION_CN):
         path = os.path.abspath(os.path.expanduser(override))
         if not os.path.isfile(path) or (os.name != "nt" and not os.access(path, os.X_OK)):
             raise AuthError("INVALID_RUNTIME_PATH")
-        return path
+        return _resolve_versioned_runtime(path) if sys.platform == "win32" else path
     home = os.path.expanduser("~")
     candidates = []
     if sys.platform == "win32":
@@ -911,19 +862,20 @@ def find_auth_file():
     home = os.path.expanduser("~")
     local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
     xdg_data = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+    new_auth_dir = os.path.join(home, ".workbuddy", "auth")
     candidates = [
-        os.path.join(local, AUTH_BASENAME),                                  # Windows 桌面端
-        os.path.join(local, AI_AUTH_BASENAME),                               # Windows 桌面端（AI 版）
-        os.path.join(local, CLI_AUTH_BASENAME),                              # Windows CodeBuddy CLI / 插件
-        os.path.join(home, "Library", "Application Support", AUTH_BASENAME),  # macOS 桌面端
-        os.path.join(xdg_data, CLI_AUTH_BASENAME),                           # Linux CodeBuddy CLI
+        os.path.join(new_auth_dir, "workbuddy-desktop.info"),                 # 5.13.1+ 桌面端（迁移后新位置）
+        os.path.join(local, AUTH_BASENAME),                                   # Windows 桌面端（旧位置）
+        os.path.join(new_auth_dir, "workbuddy-desktop-ai.info"),              # 5.13.1+ 桌面端（AI 版）
+        os.path.join(local, AI_AUTH_BASENAME),                                # Windows 桌面端（AI 版，旧位置）
+        os.path.join(local, CLI_AUTH_BASENAME),                               # Windows CodeBuddy CLI / 插件
+        os.path.join(local, VSCODE_AUTH_BASENAME),                            # Windows VSCode CodeBuddy 扩展
+        os.path.join(home, "Library", "Application Support", AUTH_BASENAME),  # macOS 桌面端（旧位置）
+        os.path.join(xdg_data, CLI_AUTH_BASENAME),                            # Linux CodeBuddy CLI
     ]
     if sys.platform == "linux":
-        candidates.append(os.path.join(xdg_data, AUTH_BASENAME))              # Linux 桌面端
-    candidates.extend([
-        os.path.join(home, ".config", AUTH_BASENAME),                        # Linux（旧猜测，保留）
-        os.path.join(home, ".workbuddy", "auth", "workbuddy-desktop.info"),  # 兜底
-    ])
+        candidates.append(os.path.join(xdg_data, AUTH_BASENAME))              # Linux 桌面端（旧位置）
+    candidates.append(os.path.join(home, ".config", AUTH_BASENAME))           # Linux（旧猜测，保留）
     for c in candidates:
         if os.path.exists(c):
             return c, candidates
@@ -1049,6 +1001,9 @@ def _try_lock(handle):
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+_REGISTRY_LOCK_BUSY = "账号清单正被另一个进程占用，请稍后重试"
+
+
 def _acquire_registry_lock(handle, timeout):
     """尝试获取清单锁；拿不到就短睡重试，超时抛 AccountsError。"""
     deadline = time.monotonic() + timeout
@@ -1058,7 +1013,7 @@ def _acquire_registry_lock(handle, timeout):
             return
         except OSError:
             if time.monotonic() >= deadline:
-                raise AccountsError("ERROR", "账号清单正被另一个进程占用，请稍后重试")
+                raise AccountsError("ERROR", _REGISTRY_LOCK_BUSY)
             time.sleep(0.05)
 
 
@@ -1082,12 +1037,27 @@ def _registry_lock(timeout=REGISTRY_LOCK_TIMEOUT):
     账号管理命令与定时任务可能同时运行：_record_account_run 若读到旧清单后再写回，
     期间完成的 unbind 会被复活（条目还在、快照已删）。所以所有 load→修改→save 都
     必须在同一把跨进程锁里完成。
+
+    打开锁文件与等待抢锁共用同一份 timeout 预算：Windows 下并发创建锁文件或安全
+    软件瞬时扫描可能让 open() 短暂抛 PermissionError，这里短退避重试并在超时后
+    统一抛 AccountsError；POSIX 的权限拒绝多为持久问题，仍立即原样抛出。
     """
     directory = accounts_dir()
     os.makedirs(directory, exist_ok=True)
-    handle = open(os.path.join(directory, REGISTRY_LOCK_NAME), "a+b")
+    lock_path = os.path.join(directory, REGISTRY_LOCK_NAME)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            handle = open(lock_path, "a+b")
+            break
+        except PermissionError:
+            if os.name != "nt":
+                raise
+            if time.monotonic() >= deadline:
+                raise AccountsError("ERROR", _REGISTRY_LOCK_BUSY) from None
+            time.sleep(0.05)
     try:
-        _acquire_registry_lock(handle, timeout)
+        _acquire_registry_lock(handle, max(0.0, deadline - time.monotonic()))
         try:
             yield
         finally:
@@ -1360,22 +1330,35 @@ def bind_account(name, source=None, force=False):
     with _registry_lock():
         registry = load_registry()
         previous = None
+        uid_owner = None
+        case_variant = None
         for other in registry["accounts"]:
             if other["name"] == name:
                 previous = other
-                if not force:
-                    raise AccountsError("ERROR", "账号「%s」已绑定；要更新凭据请加 --force" % name)
-            elif other["name"].lower() == name.lower() and not force:
-                # Windows 上 work / Work 在列表里几乎无法分辨，未加 --force 时拒绝。
-                raise AccountsError("ERROR", "已有账号「%s」与「%s」只差大小写；"
-                                             "确实要同时保留请加 --force" % (other["name"], name))
-            elif other["uid"] == uid and not force:
-                raise AccountsError("ERROR", "该登录账号已绑定为「%s」；如需重复绑定请加 --force"
-                                    % other["name"])
-            if other["name"] != name and \
-                    os.path.normcase(os.path.abspath(credential_path(other))) == target_key:
+                continue
+            if other["name"].lower() == name.lower():
+                case_variant = other["name"]
+            if other["uid"] == uid:
+                uid_owner = other["name"]
+            if os.path.normcase(os.path.abspath(credential_path(other))) == target_key:
                 raise AccountsError("ERROR", "账号「%s」的凭据文件与新账号冲突，请先解绑它"
                                     % other["name"])
+
+        # 轮转按 uid 去重。先识别会合并两个已有身份的操作，避免误提示加 --force。
+        if previous and previous["uid"] and previous["uid"] != uid and uid_owner:
+            raise AccountsError("ERROR", "该登录身份（uid %s）已绑定为「%s」，不能覆盖「%s」"
+                                "（uid %s）。请先核对账号和凭据来源"
+                                % (_uid_hint(uid), uid_owner, name, _uid_hint(previous["uid"])))
+        if not force:
+            if previous:
+                raise AccountsError("ERROR", "账号「%s」已绑定；要更新凭据请加 --force" % name)
+            if case_variant:
+                # Windows 上 work / Work 在列表里几乎无法分辨，未加 --force 时拒绝。
+                raise AccountsError("ERROR", "已有账号「%s」与「%s」只差大小写；"
+                                             "确实要同时保留请加 --force" % (case_variant, name))
+            if uid_owner:
+                raise AccountsError("ERROR", "该登录账号已绑定为「%s」；如需重复绑定请加 --force"
+                                    % uid_owner)
 
         entry = _account_entry({
             "name": name, "uid": uid, "endpoint": endpoint, "credential": credential,
@@ -1664,7 +1647,11 @@ def build_headers(session):
         "X-User-Id": uid,
         "User-Agent": "WorkBuddy",
     }
-    if account.get("enterpriseId"):
+    # 企业版登录态（account.type 为 ultimate/exclusive/enterprise，忽略大小写）下
+    # 服务端按企业上下文拒绝签到（code=10001 企业账号不支持该操作）；不发送企业头，
+    # 按个人身份领取（issue #17）。
+    account_type = str(account.get("type") or "").lower()
+    if account.get("enterpriseId") and account_type not in ("ultimate", "exclusive", "enterprise"):
         headers["X-Enterprise-Id"] = account["enterpriseId"]
         headers["X-Tenant-Id"] = account["enterpriseId"]
     if auth.get("domain"):
@@ -1957,6 +1944,82 @@ def _env_flag(name):
     return (os.environ.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
 
 
+_DOTENV_PATH_KEYS = frozenset({
+    "WORKBUDDY_AUTH_FILE", "WORKBUDDY_ACCOUNTS_DIR", "WORKBUDDY_EXE",
+    "WORKBUDDY_SIGNIN_LOG",
+})
+_DOTENV_KEYS = _DOTENV_PATH_KEYS | {
+    "WORKBUDDY_BUDGET_SECONDS", "WORKBUDDY_GROWTH_LOG_EMPTY",
+    "WORKBUDDY_CAMPAIGN_CODES", "WORKBUDDY_SERVERCHAN_SENDKEY",
+    "WORKBUDDY_FEISHU_WEBHOOK", "WORKBUDDY_FEISHU_SECRET",
+}
+
+
+def _parse_dotenv(text):
+    """解析 .env 文本，返回 [(key, value)]；非法行跳过，绝不抛异常。"""
+    items = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            continue
+        if value.lstrip().startswith(("'", '"')):
+            # 引号内的 # 属于值；闭合引号之后只允许空白或注释。
+            match = re.fullmatch(r"""(?:"((?:\\.|[^"\\])*)"|'([^']*)')\s*(?:#.*)?""", value.lstrip())
+            if not match:
+                continue
+            if match.group(1) is None:
+                value = match.group(2)
+            elif key in _DOTENV_PATH_KEYS:
+                # Windows 路径里的 \t、\n 等是目录名的一部分。
+                value = match.group(1)
+            else:
+                escapes = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}
+                value = re.sub(r"\\(.)", lambda m: escapes.get(m.group(1), m.group(0)), match.group(1))
+        else:
+            # 去掉空白前先区分 KEY= # 注释 和 KEY=#字面值。
+            value = re.split(r"\s#", value, maxsplit=1)[0].strip()
+        items.append((key, value))
+    return items
+
+
+def _load_dotenv(path=None):
+    """加载脚本同目录的 .env（或 WORKBUDDY_ENV_FILE 指定的文件）到环境变量。
+
+    已存在的环境变量优先，不会被 .env 覆盖。文件缺失、不可读或编码异常一律静默忽略；
+    文件内容（可能含 Webhook / SendKey）绝不打印。返回加载的路径，未加载返回 None。
+    """
+    if path is None:
+        path = (os.environ.get("WORKBUDDY_ENV_FILE") or "").strip()
+        if not path:
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(65537)
+        if len(data) > 65536:
+            return None
+        text = data.decode("utf-8-sig")
+    except (OSError, ValueError):
+        return None
+    for key, value in _parse_dotenv(text):
+        # Windows 上的部分 Python 3.10 版本允许把含 NUL 的字符串写入 os.environ。
+        if key not in _DOTENV_KEYS or key in os.environ or "\x00" in value:
+            continue
+        try:
+            os.environ[key] = value
+        except (OSError, ValueError):
+            # 无法写入环境的非法值不应阻断签到或其余有效配置。
+            continue
+    return path
+
+
 def _client_token(prefix="u"):
     """活动接口（抽奖/连登兑换）要求的防重放 token。
 
@@ -2015,19 +2078,39 @@ def _dumps(out):
         return repr(out)
 
 
-def _redact(text):
-    for value in sorted(_sensitive_values, key=len, reverse=True):
-        text = text.replace(value, "[REDACTED]")
-        escaped = json.dumps(value, ensure_ascii=False)[1:-1]
-        if escaped != value:
-            text = text.replace(escaped, "[REDACTED]")
-    return text
+def _redact_output(out):
+    """只替换字符串值，避免把 JSON 的键、数字和布尔值一起改掉。"""
+    secrets = set(_sensitive_values)
+    for name in ("WORKBUDDY_SERVERCHAN_SENDKEY", "WORKBUDDY_FEISHU_WEBHOOK",
+                 "WORKBUDDY_FEISHU_SECRET"):
+        value = (os.environ.get(name) or "").strip()
+        if value:
+            secrets.add(value)
+    if not secrets:
+        return out
+    secrets.update(json.dumps(s, ensure_ascii=False)[1:-1] for s in tuple(secrets))
+    ordered = sorted(secrets, key=len, reverse=True)
+
+    def redact(value):
+        if isinstance(value, dict):
+            return {key: redact(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [redact(item) for item in value]
+        if value is None or isinstance(value, (bool, int, float)):
+            return value
+        text = str(value)
+        for secret in ordered:
+            text = text.replace(secret, "[REDACTED]")
+        return text
+
+    try:
+        return redact(out)
+    except Exception:
+        return {"result": "ERROR", "needs_attention": True, "report": "汇报内容脱敏失败"}
 
 
 def _serverchan_notify(report):
     key = (os.environ.get("WORKBUDDY_SERVERCHAN_SENDKEY") or "").strip()
-    if key:
-        _sensitive_values.add(key)
     if not key or not isinstance(report, str) or not report.strip():
         return None
     try:
@@ -2045,7 +2128,7 @@ def _serverchan_notify(report):
             return "Server酱 SendKey 格式无效，请检查配置"
         request = urllib.request.Request(
             url, method="POST",
-            data=_dumps({"title": "WorkBuddy 每日签到", "desp": _redact(report)}).encode("utf-8"),
+            data=_dumps({"title": "WorkBuddy 每日签到", "desp": report}).encode("utf-8"),
             headers={"Content-Type": "application/json;charset=utf-8"},
         )
         with urllib.request.urlopen(request, timeout=5) as response:
@@ -2058,31 +2141,62 @@ def _serverchan_notify(report):
     return "Server酱推送失败，请检查网络、额度及 SendKey 配置"
 
 
-def _feishu_notify(action, report):
-    """把结果推送到飞书群机器人（本 fork 特性）。
+def _feishu_sign(timestamp, secret):
+    """飞书自定义机器人签名：timestamp + "\\n" + secret 作为 HMAC-SHA256 密钥，对空消息签名。"""
+    string_to_sign = "%s\n%s" % (timestamp, secret)
+    digest = hmac.new(string_to_sign.encode("utf-8"), digestmod=hashlib.sha256).digest()
+    return base64.b64encode(digest).decode("utf-8")
 
-    与 Server酱 并列挂在 emit 上：多账号模式下 emit 只调用一次，汇总结果只推一条。
-    --no-push 或 WORKBUDDY_NO_PUSH 可关闭；未配置 webhook 时静默跳过。
-    """
-    # 测试进程绝不发真实通知：单元测试会直接调用 _run()/main() 且不 mock 通知通道，
-    # 读到 config.json 就会把假数据推到真实群。生产运行不 import unittest，故以此判定。
-    if "unittest" in sys.modules:
-        return
-    if ("--no-push" in sys.argv) or os.environ.get("WORKBUDDY_NO_PUSH"):
-        return
-    if action not in ("auto", "silent", "growth") + POLL_ACTIONS:
-        return
+
+def _feishu_notify(report):
+    if os.environ.get("WORKBUDDY_NO_PUSH"):
+        return None
+    # 本 fork：环境变量存在即生效（空串即禁用，上游测试基类依赖此隔离）；
+    # 仅在未设置该环境变量时回退 config.json 的 feishuWebhook，兼容 fork 老配置。
     if "WORKBUDDY_FEISHU_WEBHOOK" in os.environ:
-        webhook = os.environ["WORKBUDDY_FEISHU_WEBHOOK"].strip()
+        webhook = (os.environ.get("WORKBUDDY_FEISHU_WEBHOOK") or "").strip()
     else:
-        webhook = str(_config().get("feishuWebhook") or "").strip()
+        # 测试进程不走 config.json 回退：防止未隔离的用例拿宿主机真实 webhook 外发假数据；
+        # test_feishu.py 直接单测本函数时总是显式设置环境变量，走上面分支不受影响。
+        webhook = "" if "unittest" in sys.modules else str(_config().get("feishuWebhook") or "").strip()
+        if webhook:
+            _sensitive_values.add(webhook)
+    secret = (os.environ.get("WORKBUDDY_FEISHU_SECRET") or "").strip()
     if not webhook or not isinstance(report, str) or not report.strip():
-        return
-    _sensitive_values.add(webhook)
+        return None
     try:
-        push_feishu(_redact(report), webhook)
+        if len(webhook) > 512 or re.search(r"[\s\x00-\x1f\x7f]", webhook):
+            return "飞书 Webhook 格式无效，请检查配置"
+        parsed = urllib.parse.urlsplit(webhook)
+        if (parsed.scheme != "https"
+                or (parsed.hostname or "").casefold() not in ("open.feishu.cn", "open.larksuite.com")
+                or not parsed.path.startswith("/open-apis/bot/v2/hook/")
+                or not parsed.path[len("/open-apis/bot/v2/hook/"):].strip("/")
+                or parsed.query or parsed.fragment):
+            return "飞书 Webhook 格式无效，请检查配置"
+        if secret and (len(secret) > 256 or re.search(r"[\s\x00-\x1f\x7f]", secret)):
+            return "飞书 Secret 格式无效，请检查配置"
+        payload = {
+            "msg_type": "text",
+            "content": {"text": "WorkBuddy 每日签到\n%s" % report},
+        }
+        if secret:
+            timestamp = str(int(time.time()))
+            payload["timestamp"] = timestamp
+            payload["sign"] = _feishu_sign(timestamp, secret)
+        request = urllib.request.Request(
+            webhook, method="POST",
+            data=_dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json;charset=utf-8"},
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            body = json.loads(response.read(8192).decode("utf-8"))
+            code = body.get("code", body.get("StatusCode")) if isinstance(body, dict) else None
+            if 200 <= response.status < 300 and type(code) is int and code == 0:
+                return None
     except Exception:
-        pass  # 通知失败绝不能影响签到结果
+        pass  # 第三方错误可能带 Webhook/Secret，只返回固定提示。
+    return "飞书推送失败，请检查网络及 Webhook / Secret 配置"
 
 
 def emit(out, action):
@@ -2111,13 +2225,17 @@ def emit(out, action):
             )
     if _config_warning and isinstance(out, dict):
         out = dict(out, config_warning=_config_warning)
+    out = _redact_output(out)
     if isinstance(out, dict) and action in ("auto", "silent"):
-        warning = _serverchan_notify(out.get("report"))
-        if warning:
-            out["notification_warning"] = warning
-    if isinstance(out, dict):
-        _feishu_notify(action, out.get("report"))
-    payload = _redact(_dumps(out))
+        warnings = [
+            warning for warning in (
+                _serverchan_notify(out.get("report")),
+                _feishu_notify(out.get("report")),
+            ) if warning
+        ]
+        if warnings:
+            out["notification_warning"] = "；".join(warnings)
+    payload = _dumps(out)
     is_error = isinstance(out, dict) and out.get("result") == "ERROR"
     if not str(action).startswith("silent"):
         try:
@@ -3150,7 +3268,7 @@ def _parse_argv(argv):
         elif arg == "--force":
             force = True
         elif arg == "--no-push":
-            pass  # 本 fork：推送开关由 emit 判定，解析阶段仅吞掉该参数
+            os.environ["WORKBUDDY_NO_PUSH"] = "1"  # 本 fork：手动跑 run-once 时不推送
         elif arg in ("-h", "--help", "help"):
             return "help", None, None, False
         elif arg.startswith("-"):
@@ -3181,6 +3299,7 @@ def _parse_argv(argv):
 
 def main(argv=None):
     """薄壳：只负责取命令 + 兜住一切异常，保证 silent 模式下结果必定落盘。"""
+    _load_dotenv()
     args = list(sys.argv[1:] if argv is None else argv)
     try:
         action, account, source, force = _parse_argv(args)
@@ -3284,11 +3403,17 @@ def _dispatch(action, headers, endpoint):
     return 0, {"result": "OK"}, False, steps
 
 
+def _rebind_hint(label, entry):
+    name = label or (entry or {}).get("name") or "<账号名>"
+    return ("请在客户端重新登录「%s」对应的账号，确认身份后执行 python signin.py bind %s --force"
+            % (name, name))
+
+
 def _run_one_account(action, auth_file, label=None, entry=None):
     """跑单个账号的凭据；返回 (code, out, quiet, steps)，所有异常都转成可汇报结果。"""
     if auth_file is None:
         return 1, {"result": "MISSING", "needs_attention": True,
-                   "report": "该账号的凭据副本已丢失，请重新登录该账号后执行 bind --force"}, False, []
+                   "report": "该账号的凭据副本已丢失。" + _rebind_hint(label, entry)}, False, []
 
     try:
         session = load_session_retry(auth_file)
@@ -3316,10 +3441,8 @@ def _run_one_account(action, auth_file, label=None, entry=None):
         # 过期预判只适用于绑定快照；客户端当前登录沿用原有服务端认证行为。
         expired = _session_expired(session) if entry else None
         if expired:
-            hint = ("signin.py bind %s --force" % label) if label else "bind --force"
             return 1, {"result": "EXPIRED", "needs_attention": True,
-                       "report": "该账号的登录凭据已于 %s 过期，请重新登录该账号后执行 %s"
-                                 % (expired, hint)}, False, []
+                       "report": "快照已于 %s 过期。" % expired + _rebind_hint(label, entry)}, False, []
         session = resolve_session(session)
         headers = build_headers(session)
     except AuthError as e:
@@ -3329,7 +3452,12 @@ def _run_one_account(action, auth_file, label=None, entry=None):
     # 只有具名账号（绑定过的）才带 uid 提示：没绑账号时输出与原来保持一致。
     out_entry = {"uid_hint": _uid_hint(session["account"].get("uid"))} if label else {}
     code, out, quiet, steps = _dispatch(action, headers, endpoint)
-    out = dict(out_entry, **out) if isinstance(out, dict) else out
+    if isinstance(out, dict):
+        out = dict(out_entry, **out)
+        if entry and (
+            out.get("result") == "AUTH_REJECTED" or out.get("growth_result") == "AUTH_REJECTED"
+        ) and isinstance(out.get("report"), str):
+            out["report"] += "；在客户端点击「退出登录」会吊销旧快照令牌。" + _rebind_hint(label, entry)
     return code, out, quiet, steps
 
 
